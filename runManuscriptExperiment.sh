@@ -1,4 +1,4 @@
 #!/bin/sh
 
-./runManuscriptInSeq.sh
 ./runManuscriptTotal.sh
+./runManuscriptInSeq.sh
