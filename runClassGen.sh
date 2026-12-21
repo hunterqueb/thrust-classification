@@ -1,18 +1,15 @@
 #!/bin/bash
+#
+# End-to-end manuscript experiment runner (Acta submission).
+# Runs the low-data sweep (in-distribution + OOD), cross-regime transfer learning
+# sweep, and auxiliary manuscript plots.
+#
+# All sweep environment variables (SEEDS, PROP_MINS, FEATS, DRY_RUN, N_BOOT, ...)
+# pass through to the underlying scripts.
 
-# -- latest!
+set -euo pipefail
+cd "$(dirname "$0")"
 
-# remove all classification results to avoid confusion 
-./removeClassResults.sh
-# run generateThrustClass.sh to generate the classification results without energy features
-./generateThrustClass.sh
-# generate latex tables for results without energy features
-./generateLaTeXTablesColor.sh
-# remove classification logs to avoid issue with energy features logs but preserve latex table files
-./removeClassLogs.sh
-# run generateThrustClass_energy.sh to generate the classification results with energy features
-./generateThrustClass_energy.sh
-# generate latex tables for results with energy features
-./generateLaTeXTablesColor_energy.sh
-
-mv *.tex gmat/data/tables/
+./runManuscriptExperiment_low.sh
+./runManuscriptExperiment_transfer.sh
+./runManuscriptOtherPlots.sh

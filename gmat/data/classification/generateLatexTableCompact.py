@@ -147,7 +147,15 @@ def is_oe_log(stem: str) -> bool:
 
 
 def normalize_models(df: pd.DataFrame) -> pd.DataFrame:
-    mapping = {"Decision Trees": "DT", "Mamba": "S4"}
+    mapping = {
+        "Decision Trees": "DT",  # legacy alias: pre-rename logs used this bare name for LightGBM
+        "Decision Trees (LightGBM)": "LightGBM",
+        "Mamba": "S4",
+        "Random Forest": "RF",
+        "Extra Trees": "ET",
+        "Nearest Neighbor": "1-NN",
+        "1D-CNN (InceptionTime)": "CNN",
+    }
     g = df.copy()
     g["model_display"] = g["model"].map(mapping).fillna(g["model"])
     return g
@@ -324,7 +332,7 @@ def make_latex_table(
         + "\\centering\n"
         + "\\setlength{\\tabcolsep}{3pt}\n"
         + "\\renewcommand{\\arraystretch}{1.1}\n\n"
-        + "\\resizebox{\\textwidth}{!}{%\n"
+        + "\\resizebox{\\ifdim\\width>\\textwidth\\textwidth\\else\\width\\fi}{!}{%\n"
         + "\\begin{tabular}{" + colspec + "}\n"
         + "\\toprule\n"
         + top_row + "\n"
