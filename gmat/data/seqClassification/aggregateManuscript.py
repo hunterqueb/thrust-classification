@@ -69,6 +69,12 @@ def apply_subset(a: argparse.Namespace, ap: argparse.ArgumentParser) -> None:
     if SUBSET:
         print(f"  (subset {SUBSET}: only those logs, writing to {a.out_dir})")
 TEST_RE = re.compile(r"Test_([A-Za-z][A-Za-z0-9\-/]*)_")
+# --pretrain-orbit runs (runManuscriptExperiment_transfer.sh): FT<src><n>_ = pretrained on n <src>
+# trajectories, then fine-tuned on the directory's orbit. Their train label becomes "<src><n>-ft", so a
+# fine-tuned arm never averages into the target-only run of the same stem, and every table, CI and
+# filename downstream sees it as its own train->test arm (e.g. leo600-ft -> geo).
+FT_RE = re.compile(r"(?:^|_)FT([a-z]+)(\d+)_")
+FT_LABEL_RE = re.compile(r"([a-z]+)(\d+)-ft")
 PROP_RE = re.compile(r"^(\d+)min")
 KEYS = ["feat", "train", "test", "propMin", "model", "eval_stage"]
 
@@ -132,12 +138,13 @@ def _config(stem: str, relpath: str) -> dict:
     """Config back out of the log name. Train orbit comes from the relpath (logLoc uses --orbit, so
     a leo->geo run lives under leo/); everything else from the stem's strAdd tail."""
     suf = _suffix(stem)                      # e.g. "Energy_J2Energy_OE_Test_geo_Seed1"
-    train = relpath.replace("\\", "/").split("/")[0]
+    orbit = relpath.replace("\\", "/").split("/")[0]
     t = TEST_RE.search(suf)
     m = SEED_RE.search(suf)
+    ft = FT_RE.search(suf)
     return {
-        "train": train,
-        "test": t.group(1) if t else train,
+        "train": f"{ft.group(1)}{ft.group(2)}-ft" if ft else orbit,
+        "test": t.group(1) if t else orbit,
         "propMin": int(PROP_RE.match(stem).group(1)),
         # Order matters: the ladder arm is phys PLUS --residual-ladder, so it also carries OE_.
         # Checking OE first would silently fold the two arms together.
@@ -401,6 +408,10 @@ def arm_slug(train: str, test: str) -> str:
 
 
 def _arm_phrase(train: str, test: str) -> str:
+    ft = FT_LABEL_RE.fullmatch(train)
+    if ft:
+        return (f"pretrained on {ft.group(2)} {ft.group(1).upper()} trajectories, "
+                f"fine-tuned and tested on {test.upper()}")
     if train == test:
         return f"{train.upper()} train and test"
     return f"trained on {train.upper()}, tested out-of-distribution on {test.upper()}"
@@ -599,6 +610,9 @@ def boxplot_pdf(ev: pd.DataFrame, out_dir: Path, metric: str = "macro_f1",
 
 
 def _arm_title(train: str, test: str) -> str:
+    ft = FT_LABEL_RE.fullmatch(train)
+    if ft:
+        return f"{ft.group(1).upper()}$_{{{ft.group(2)}}}$ $\\rightarrow$ {test.upper()} (fine-tuned)"
     return train.upper() if train == test else f"{train.upper()} $\\rightarrow$ {test.upper()}"
 
 
@@ -835,6 +849,15 @@ def _selfcheck() -> None:
     assert not manuscript_stem("30min1500Energy_J2Energy_OE_Train_6000_EvalTest_Seed0")
     assert manuscript_stem("30min1500Train_600_EvalTest_Seed0")              # ECI: no feature tokens
     assert not manuscript_stem("30min1500Energy_J2Energy_OE_Norm_Train_600_Test_geo_Seed0")
+    # fine-tuned runs: own arm, picked up by their target-ratio subset only
+    assert _config("30min1500Energy_J2Energy_OE_Train_60_FTleo600_EvalTest_Seed2", "geo/30min-1500/x.log") == {
+        "train": "leo600-ft", "test": "geo", "propMin": 30, "feat": "phys", "seed": 2}
+    assert _config("10min1500Train_60_FTleo600_EvalTest_Seed0", "meo/10min-1500/x.log")["train"] == "leo600-ft"
+    SUBSET = "Train_60"
+    assert manuscript_stem("30min1500Energy_J2Energy_OE_Train_60_FTleo600_EvalTest_Seed0")
+    assert not manuscript_stem("30min1500Energy_J2Energy_OE_Train_600_EvalTest_Seed0")   # 600 != 60
+    assert arm_slug("leo600-ft", "geo") == "seq_leo600-ft_to_geo"
+    assert "fine-tuned" in _arm_title("leo600-ft", "geo") and "600 LEO" in _arm_phrase("leo600-ft", "meo")
     SUBSET = ""
     assert (_config("10min1500Energy_J2Energy_OE_OnePass_EvalTest_Seed0", "leo/x/y.log")
             == _config("10min1500Energy_J2Energy_OE_EvalTest_Seed0", "leo/x/y.log"))

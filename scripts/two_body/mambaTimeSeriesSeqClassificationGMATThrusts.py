@@ -213,6 +213,19 @@ parser.add_argument("--conformal", dest="conformal_alpha", type=float, default=0
                           "(cross-orbit runs already have one, but the coverage guarantee assumes the eval "
                           "split matches the calibration split's distribution, which cross-orbit violates -- "
                           "the reported coverage then measures that shift). 0 (default): off.")
+parser.add_argument("--pretrain-orbit", dest="pretrain_orbit", type=str, default=None,
+                     help="Transfer learning: pretrain every joint model on this SOURCE orbit (its own seeded "
+                          "split at --pretrain-ratio, standardized on its own train split), then fine-tune on "
+                          "--orbit's --train_ratio split and evaluate on --orbit's test split. Neural backbones "
+                          "start from the source weights (lr --ft-lr); LightGBM keeps boosting from the source "
+                          "booster; MiniRocket keeps the source kernels and pulls its ridge head toward the "
+                          "source head (transfer.biasedRidgeDual). Source models are cached under "
+                          "<src>/<P>min-<n>/weights/, so a second target reuses them. Tagged FT<src><n>_. "
+                          "Joint mode only, no --test.")
+parser.add_argument("--pretrain-ratio", dest="pretrain_ratio", type=float, default=0.7,
+                     help="--train_ratio of the --pretrain-orbit source split (val = this too unless 0.7).")
+parser.add_argument("--ft-lr", dest="ft_lr", type=float, default=1e-4,
+                     help="Adam learning rate for fine-tuning the pretrained neural backbones (default 1e-4).")
 
 parser.set_defaults(use_lstm=True)
 parser.set_defaults(use_mamba=True)
@@ -282,6 +295,18 @@ smoothMaxGap = args.smooth_max_gap
 runSeed = args.seed
 evalTest = args.eval_test
 conformalAlpha = args.conformal_alpha
+pretrainOrbit = args.pretrain_orbit
+pretrainRatio = args.pretrain_ratio
+ftLR = args.ft_lr
+if pretrainOrbit:
+    if testSet != orbitType or testSys != numRandSys:
+        parser.error("--pretrain-orbit evaluates on --orbit's own test split; drop --test")
+    if pretrainOrbit == orbitType:
+        parser.error("--pretrain-orbit must differ from --orbit (same ICs, overlapping splits)")
+    if runMode != "joint":
+        parser.error("--pretrain-orbit supports --mode joint only")
+    if use_hybrid or use_xgboost or use_catboost or use_random_forest or use_extra_trees or use_mlp:
+        parser.error("--pretrain-orbit transfers the neural backbones, LightGBM and MiniRocket only")
 if args.pca is not None and args.pca > 0:
     pca_n_components = args.pca
 else:
@@ -313,6 +338,7 @@ device = getDevice()
 
 from seqData import *  # noqa: F401,F403 -- residual-ladder names, label conventions, data loading
 from conformal import composedProbs, printHeader, reportConformal, saveScores
+from transfer import ftToken, pickleLoad, pickleSave, pretrained, sourceDir
 
 
 strAdd = ""
@@ -338,6 +364,8 @@ if useOnePass:
     strAdd = strAdd + "OnePass_"
 if train_ratio != 0.7:
     strAdd = strAdd + f"Train_{int(4*train_ratio*numRandSys)}_"
+if pretrainOrbit:
+    strAdd = strAdd + ftToken(pretrainOrbit, pretrainRatio, numRandSys)
 if testSet != orbitType:
     strAdd = strAdd + "Test_" + testSet + "_"
 if velNoise != 1e-3:
@@ -371,6 +399,8 @@ logFileLoc = logLoc + logStem + '.log'
 # --conformal under --save: raw scores per model for scripts/two_body/uncertaintyReport.py. Gated on
 # --save so an unsaved dev run with the same flags cannot overwrite a logged run's scores.
 scoresLoc = logLoc + "scores/" + logStem + "/"
+srcWeightsLoc = (sourceDir("seqClassification", pretrainOrbit, numMinProp, numRandSys, pretrainRatio, logStem)
+                 if pretrainOrbit else None)
 
 # Per-timestep sequence-prediction plots (see plotSequencePrediction) are generated regardless of
 # --save, since they're a standalone visual artifact rather than part of the redirected log.
@@ -1264,14 +1294,15 @@ def evaluateClassicPerTimestep(model, eval_data, eval_labels, class_names, hanke
 
 def runClassicFamily(name, classifier_ctor, num_classes, mode_name, class_names,
                       train_data, train_labels, eval_data, eval_labels,
-                      hankel_L, pad_idx, size_fn, smooth_max_gap=0, cal=None):
+                      hankel_L, pad_idx, size_fn, smooth_max_gap=0, cal=None, init_model=None):
     """classifier_ctor: callable(num_classes) -> unfit sklearn-API classifier instance.
-    cal: (cal_data, cal_joint) -> also run the --conformal report (joint mode only)."""
+    cal: (cal_data, cal_joint) -> also run the --conformal report (joint mode only).
+    init_model: LightGBM only (--pretrain-orbit) -- a source booster to keep boosting from."""
     print(f"\nEntering {name} ({mode_name}) Training Loop")
     X_train, y_train, _ = buildHankelWindowRowsPerTimestep(train_data, train_labels, hankel_L, pad_idx=pad_idx, drop_masked=True)
     clf = classifier_ctor(num_classes)
     t = timer()
-    clf.fit(X_train, y_train)
+    clf.fit(X_train, y_train, **({"init_model": init_model} if init_model is not None else {}))
     t.toc()
     size_fn(clf)
 
@@ -1336,11 +1367,12 @@ def runClassicMLModes(name, classifier_ctor, size_fn,
                        train_data, train_joint, train_stage1, train_stage2,
                        eval_data, eval_joint, eval_stage1, eval_stage2,
                        hankel_L, pad_idx,
-                       run_joint, run_cascade, run_stage1_solo, run_stage2_solo, smooth_max_gap=0, cal=None):
+                       run_joint, run_cascade, run_stage1_solo, run_stage2_solo, smooth_max_gap=0, cal=None,
+                       init_model=None):
     if run_joint:
         runClassicFamily(name, classifier_ctor, 4, "joint", JOINT_CLASS_NAMES,
                           train_data, train_joint, eval_data, eval_joint, hankel_L, pad_idx, size_fn,
-                          smooth_max_gap=smooth_max_gap, cal=cal)
+                          smooth_max_gap=smooth_max_gap, cal=cal, init_model=init_model)
     if run_cascade:
         runClassicCascade(name, classifier_ctor, train_data, train_joint, eval_data, eval_joint,
                            hankel_L, pad_idx, size_fn, smooth_max_gap=smooth_max_gap, cal=cal)
@@ -1602,11 +1634,13 @@ def _minirocketChunks(tf, X, n_feat, mask=None):
         yield i, (F[keep] if keep is not None else F)
 
 
-def _ridgeFit(tf, X, n_feat, targets, mask=None, alpha=1.0):
+def _ridgeFit(tf, X, n_feat, targets, mask=None, alpha=1.0, priors=None):
     """Ridge regression onto one-hot targets, accumulated chunk by chunk (equivalent to
     RidgeClassifier, but only one chunk ever in float64). targets: list of (y, num_classes) -> list
     of coefficient matrices. Heads passed together share the K x K Gram, which is the dominant cost
-    (~124s per build at 30 min); stage 2 needs its own call since it is masked to thrust frames."""
+    (~124s per build at 30 min); stage 2 needs its own call since it is masked to thrust frames.
+    priors: optional list of [P,n] heads, one per target (--pretrain-orbit): shrink toward the prior
+    instead of toward 0, i.e. (G + aI)W = B + aW0 -- the primal form of transfer.biasedRidgeDual."""
     P = n_feat + 1
     G = np.zeros((P, P))
     Bs = [np.zeros((P, n)) for _, n in targets]
@@ -1620,6 +1654,8 @@ def _ridgeFit(tf, X, n_feat, targets, mask=None, alpha=1.0):
             Y[np.arange(len(yb)), yb] = 1.0
             B += Fb.T @ Y
     G[np.diag_indices(P - 1)] += alpha      # last column is the intercept -- leave it unpenalised
+    for B, W0 in zip(Bs, priors or []):
+        B[:-1] += alpha * W0[:-1]
     return [np.linalg.solve(G, B) for B in Bs]
 
 
@@ -1658,8 +1694,10 @@ def printMiniRocketRidgeSize(tf, head):
 
 def runMiniRocketPerTimestep(train_data, train_joint, eval_data, eval_joint, pad_idx, num_kernels,
                               run_joint, run_cascade, run_stage1_solo, run_stage2_solo,
-                              smooth_max_gap=0, cal=None):
-    """One shared windowed MiniRocket transform, then a ridge head per requested mode. All heads are
+                              smooth_max_gap=0, cal=None, source=None):
+    """source: (tf, W_joint) from the --pretrain-orbit source -- reuse its fitted transform and fit the
+    joint ridge head toward W_joint (_ridgeFit priors) instead of fitting both from scratch.
+    One shared windowed MiniRocket transform, then a ridge head per requested mode. All heads are
     fitted, and all eval predictions made in one streamed pass, before anything is reported --
     features are never stored, so interleaving would re-transform per report.
     cal: (cal_data, cal_joint) -> one more streamed pass over the calibration windows, then the
@@ -1674,7 +1712,7 @@ def runMiniRocketPerTimestep(train_data, train_joint, eval_data, eval_joint, pad
     print(f"  train rows {X_train.shape}, eval rows {X_eval.shape}")
 
     tTf = timer()
-    tf = _fitMiniRocketTransform(X_train, num_kernels, seed=runSeed)
+    tf = source[0] if source is not None else _fitMiniRocketTransform(X_train, num_kernels, seed=runSeed)
     n_feat = tf.transform(X_train[:2]).shape[1]
     print(f"  requested {num_kernels} kernels -> sktime produced {n_feat} features")
     tTf.tocStr("MiniRocket Transform Fit Time")
@@ -1697,7 +1735,7 @@ def runMiniRocketPerTimestep(train_data, train_joint, eval_data, eval_joint, pad
     heads = ([(y_train_joint, 4)] if run_joint else []) + ([(y_train_stage1, 2)] if want_s1 else [])
     if heads:
         tFit = timer()
-        fitted = _ridgeFit(tf, X_train, n_feat, heads)
+        fitted = _ridgeFit(tf, X_train, n_feat, heads, priors=[source[1]] if source is not None else None)
         fit_s = tFit.tocVal()   # tocVal, not toc: toc() also prints, which would emit a
         # stray timing line before the 'Entering' block the parser attributes it to.
         if run_joint:
@@ -1827,21 +1865,28 @@ def main():
         'test_systems': testSys,
     }
 
-    if train_ratio == 0.7:
-        val_ratio = 0.15
-        test_ratio = 0.15
-    else:
-        val_ratio = train_ratio
-        test_ratio = 1.0 - train_ratio - val_ratio
+    def _load(cfg, r):
+        v = 0.15 if r == 0.7 else r     # val = train unless the 0.7/0.15/0.15 default
+        return prepareInSequenceThrustClassificationDatasets(
+            cfg, dataConfig,
+            train_ratio=r, val_ratio=v, test_ratio=1.0 - r - v,
+            pos_noise_std=1e3 * velNoise, vel_noise_std=velNoise,
+            batch_size=16, oversample=useOversample, standardize=useStandardize,
+            seed=runSeed,
+        )
 
     (train_loader, val_loader, test_loader,
-     train_data, train_joint, val_data, val_joint, test_data, test_joint) = prepareInSequenceThrustClassificationDatasets(
-        yaml_config, dataConfig,
-        train_ratio=train_ratio, val_ratio=val_ratio, test_ratio=test_ratio,
-        pos_noise_std=1e3 * velNoise, vel_noise_std=velNoise,
-        batch_size=16, oversample=useOversample, standardize=useStandardize,
-        seed=runSeed,
-    )
+     train_data, train_joint, val_data, val_joint, test_data, test_joint) = _load(yaml_config, train_ratio)
+
+    # --pretrain-orbit: the source split, loaded on the first cache miss only (inside pretrained(), so
+    # its printout lands in pretrain.txt). Standardized on its OWN train split, like a sweep run on it;
+    # the target above is standardized on the target's -- each model sees z-scored inputs in its domain.
+    _src = []
+    def srcData():
+        if not _src:
+            _src.append(_load(dict(yaml_config, orbit=pretrainOrbit, test_dataset=pretrainOrbit,
+                                   test_systems=numRandSys), pretrainRatio))
+        return _src[0]
 
     input_size = train_data.shape[2]
     hidden_factor = 8
@@ -1870,6 +1915,19 @@ def main():
     if conformalAlpha > 0 and not use_test_eval:
         print("[skip] --conformal calibrates on the validation split, which is also the eval split "
               "here; add --eval-test to report conformal sets on the held-out test split.")
+
+    def initFromSource(model, backbone):
+        """--pretrain-orbit: load (or first fit on the source and cache) this backbone's joint weights."""
+        def fit():
+            src_train, src_val = srcData()[:2]
+            train_model(model, src_train, src_val, num_epochs=num_epochs, num_classes=4,
+                        mode='joint', schedulerPatience=schedulerPatience)
+            return model.state_dict()
+        sd = pretrained(f"{srcWeightsLoc}{backbone.upper()}_joint.pt", fit, torch.save,
+                        lambda p: torch.load(p, map_location="cpu"))
+        model.double().load_state_dict(sd)   # double first: the cached weights are float64
+        if runSeed is not None:
+            torch.manual_seed(runSeed)       # fine-tune RNG identical whether or not the cache hit
 
     backbones = (["lstm"] if use_lstm else []) + (["mamba"] if use_mamba else [])
     if use_transformer:
@@ -1953,8 +2011,11 @@ def main():
         if run_joint:
             print(f"\nEntering {backbone.upper()} Joint (4-class) Training Loop")
             model_joint = build_model(backbone, 4, input_size, hidden_size, num_layers)
+            if pretrainOrbit:
+                initFromSource(model_joint, backbone)
             train_model(model_joint, train_loader, val_loader, num_epochs=num_epochs, num_classes=4,
-                        mode='joint', schedulerPatience=schedulerPatience)
+                        mode='joint', schedulerPatience=schedulerPatience,
+                        lr=ftLR if pretrainOrbit else 1e-3)
             printModelParmSize(model_joint)
             print(f"\n{backbone.upper()} Joint Validation")
             jointInference = timer()
@@ -2036,11 +2097,21 @@ def main():
         from qutils.ml.classic.classifier import printDTModelSize
         ctor = lambda nc: LGBMClassifier(objective="multiclass", num_classes=nc, n_estimators=30, max_depth=-1,
                                           learning_rate=0.05, subsample=0.8, colsample_bytree=0.8, verbosity=-1)
+        lgb_src = None
+        if pretrainOrbit:
+            # Continued boosting: the target fit adds its 30 trees on top of the source booster's.
+            def fit_lgb():
+                sd = srcData()
+                X_src, y_src, _ = buildHankelWindowRowsPerTimestep(sd[3], sd[4], hankel_L, pad_idx=-100)
+                return ctor(4).fit(X_src, y_src)
+            lgb_src = pretrained(f"{srcWeightsLoc}LightGBM_joint.txt", fit_lgb,
+                                 lambda m, p: m.booster_.save_model(p), lambda p: p)
         runClassicMLModes("LightGBM", ctor, printDTModelSize,
                            train_data, train_joint, train_stage1, train_stage2,
                            eval_data, eval_joint, eval_stage1, eval_stage2,
                            hankel_L, -100, run_joint, run_cascade, run_stage1_solo, run_stage2_solo,
-                           smooth_max_gap=smoothMaxGap, cal=(val_data, val_joint) if runConformal else None)
+                           smooth_max_gap=smoothMaxGap, cal=(val_data, val_joint) if runConformal else None,
+                           init_model=lgb_src)
 
     if use_xgboost:
         from xgboost import XGBClassifier
@@ -2111,11 +2182,22 @@ def main():
             print(f"[skip] MINIROCKET needs at least {MINIROCKET_WINDOW} timesteps per trajectory "
                   f"(kernel length); this run has {train_data.shape[1]}.")
         else:
+            mr_src = None
+            if pretrainOrbit:
+                def fit_mr():
+                    sd = srcData()
+                    X_src, idx_src = _minirocketWindows(sd[3])
+                    tf = _fitMiniRocketTransform(X_src, minirocketKernels, seed=runSeed)
+                    n_feat = tf.transform(X_src[:2]).shape[1]
+                    y_src = sd[4][idx_src[:, 0], idx_src[:, 1]]
+                    return tf, _ridgeFit(tf, X_src, n_feat, [(y_src, 4)])[0]
+                mr_src = pretrained(f"{srcWeightsLoc}MiniRocket_joint.pkl", fit_mr, pickleSave, pickleLoad)
             runMiniRocketPerTimestep(train_data, train_joint, eval_data, eval_joint, -100,
                                       minirocketKernels, run_joint, run_cascade,
                                       run_stage1_solo, run_stage2_solo,
                                       smooth_max_gap=smoothMaxGap,
-                                      cal=(val_data, val_joint) if runConformal else None)
+                                      cal=(val_data, val_joint) if runConformal else None,
+                                      source=mr_src)
 
 
 if __name__ == "__main__":

@@ -77,7 +77,11 @@ def total_ci(trains, n_boot: int, level: float) -> dict:
     """(*CELL, metric) -> (lo, hi) for the whole-trajectory runs, from each log's confusion matrix.
     Same log set as load_total: every manuscript_stem log under the train orbit's directory."""
     runs = {}
+    # Logs live under the directory of the orbit they were TRAINED on -- not a fine-tuned arm's label
+    # (leo600-ft), whose logs sit under the target orbit's directory -- so walk orbit directories only.
     for train in trains:
+        if not (CLASS_DIR / train).is_dir():
+            continue
         for log in sorted((CLASS_DIR / train).rglob("*.log")):
             if not manuscript_stem(log.stem):
                 continue
@@ -138,7 +142,7 @@ def main() -> None:
 
     ci, ci_note = {}, ""
     if a.ci:
-        ci = {**total_ci(sorted(tot.train.unique()), a.n_boot, a.ci_level), **seq_ci(a.ci_level, a.out_dir)}
+        ci = {**total_ci(sorted(set(tot.train) | set(tot.test)), a.n_boot, a.ci_level), **seq_ci(a.ci_level, a.out_dir)}
         ci_note = (f"Super/subscripts: distance from the mean to the upper/lower bound of the "
                    f"{a.ci_level:.0%} hierarchical bootstrap interval over seeds and evaluation "
                    f"trajectories.").replace("%", "\\%")

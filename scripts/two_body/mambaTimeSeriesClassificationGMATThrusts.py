@@ -86,6 +86,18 @@ parser.add_argument("--conformal", dest="conformal_alpha", type=float, default=0
                           "on the validation split, so it needs a held-out eval split: --eval-test "
                           "in-distribution, or a cross-orbit --test (where the guarantee no longer holds and "
                           "the reported coverage measures the shift). 0 (default): off.")
+parser.add_argument("--pretrain-orbit", dest="pretrain_orbit", type=str, default=None,
+                     help="--seq-data only. Transfer learning: pretrain each model on this SOURCE orbit (its own "
+                          "seeded split at --pretrain-ratio, standardized on its own train split), then fine-tune "
+                          "on --orbit's --train_ratio split and evaluate on --orbit's test split. Neural nets start "
+                          "from the source weights (lr --ft-lr); LightGBM keeps boosting from the source booster; "
+                          "MiniRocket keeps the source kernels/scaler and pulls its ridge head toward the source "
+                          "head (transfer.biasedRidgeDual). Source models are cached under "
+                          "<src>/<P>min-<n>/weights/. Tagged FT<src><n>_. No --test.")
+parser.add_argument("--pretrain-ratio", dest="pretrain_ratio", type=float, default=0.7,
+                     help="--train_ratio of the --pretrain-orbit source split (val = this too unless 0.7).")
+parser.add_argument("--ft-lr", dest="ft_lr", type=float, default=1e-4,
+                     help="Adam learning rate for fine-tuning the pretrained neural nets (default 1e-4).")
 
 parser.set_defaults(use_lstm=True)
 parser.set_defaults(OE=False)
@@ -147,6 +159,9 @@ useJ2Energy = args.use_j2_energy
 useResidualLadder = args.use_residual_ladder
 useStandardize = args.standardize
 conformalAlpha = args.conformal_alpha
+pretrainOrbit = args.pretrain_orbit
+pretrainRatio = args.pretrain_ratio
+ftLR = args.ft_lr
 # every eval site below reports on the held-out test split iff this is set
 evalOnTest = evalTest or testSet != orbitType
 
@@ -154,6 +169,15 @@ if not useSeqData and (useJ2Energy or useResidualLadder or useStandardize):
     parser.error("--j2-energy/--residual-ladder/--standardize require --seq-data")
 if useSeqData and (frame != "eci" or args.pca or args.useMLP):
     parser.error("--seq-data supports --frame eci only, without --pca/--mlp (those use the qutils loader)")
+if pretrainOrbit:
+    if not useSeqData:
+        parser.error("--pretrain-orbit requires --seq-data")
+    if testSet != orbitType or testSys != numRandSys:
+        parser.error("--pretrain-orbit evaluates on --orbit's own test split; drop --test")
+    if pretrainOrbit == orbitType:
+        parser.error("--pretrain-orbit must differ from --orbit (same ICs, overlapping splits)")
+    if useHybrid or use_xgboost or use_catboost or use_random_forest or use_extra_trees or use_nearestNeighbor:
+        parser.error("--pretrain-orbit transfers the neural nets, LightGBM and MiniRocket only")
 
 if frame != "eci":
     _disabled = []
@@ -495,6 +519,9 @@ if useHybrid:
 #     strAdd = strAdd + "1-NN_"
 if train_ratio != 0.7:
     strAdd = strAdd + f"Train_{int(4*train_ratio*numRandSys)}_"
+if pretrainOrbit:
+    from transfer import ftToken
+    strAdd = strAdd + ftToken(pretrainOrbit, pretrainRatio, numRandSys)
 if testSet != orbitType:
     strAdd = strAdd + "Test_" + testSet + "_"
 if velNoise != 1e-3:
@@ -519,6 +546,10 @@ logFileLoc = logLoc + str(numMinProp) + "min" + str(numRandSys)+ strAdd +'.log'
 # --conformal under --save: raw scores per model for scripts/two_body/uncertaintyReport.py. Gated on
 # --save so an unsaved dev run with the same flags cannot overwrite a logged run's scores.
 scoresLoc = logLoc + "scores/" + str(numMinProp) + "min" + str(numRandSys) + strAdd + "/"
+if pretrainOrbit:
+    from transfer import sourceDir
+    srcWeightsLoc = sourceDir("classification", pretrainOrbit, numMinProp, numRandSys, pretrainRatio,
+                              str(numMinProp) + "min" + str(numRandSys) + strAdd)
 _frameTag = frame if frame != "eci" else ("OE" if useOE else "cart")
 shap_dir_mamba = logLoc+ f"shap/mamba_{orbitType}_eval_{_frameTag}_"+str(strAdd)
 shap_dir_lstm = logLoc+ f"shap/lstm_{orbitType}_eval_{_frameTag}_"+str(strAdd)
@@ -811,7 +842,7 @@ def main():
     hidden_size = int(input_size * hidden_factor) # must be multiple of train dim
     num_layers = 1
     num_classes = 4  # e.g., multiclass classification
-    learning_rate = 1e-3
+    learning_rate = ftLR if pretrainOrbit else 1e-3   # --pretrain-orbit: every optimizer below fine-tunes
     num_epochs = 100
 
     if useOnePass:
@@ -841,6 +872,36 @@ def main():
     if conformalAlpha > 0 and not evalOnTest:
         print("[skip] --conformal calibrates on the validation split, which is also the eval split "
               "here; add --eval-test to report conformal sets on the held-out test split.")
+
+    if pretrainOrbit:
+        from sklearn.base import clone
+        from transfer import biasedRidgeDual, pickleLoad, pickleSave, pretrained
+        # The source split, loaded on the first cache miss only (inside pretrained(), so its printout
+        # lands in pretrain.txt), standardized on its own train split.
+        _src = []
+        def srcData():
+            if not _src:
+                r = pretrainRatio
+                v = 0.15 if r == 0.7 else r
+                _src.append(loadSeqDataset(dict(yaml_config, orbit=pretrainOrbit, test_dataset=pretrainOrbit,
+                                                test_systems=numRandSys), dataConfig, r, v, 1.0 - r - v))
+            return _src[0]
+
+        def initFromSource(model, name):
+            """Load (or first fit on the source at lr 1e-3 and cache) this net's weights, in place --
+            the optimizer already built on model.parameters() then fine-tunes them."""
+            def fit():
+                s_train, s_val, s_test = srcData()[:3]
+                opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+                sch = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode='min', factor=0.5,
+                                                                 patience=schedulerPatience)
+                trainClassifier(model, opt, sch, [s_train, s_test, s_val], criterion, num_epochs, device,
+                                classLabels=classlabels)
+                return model.state_dict()
+            model.load_state_dict(pretrained(f"{srcWeightsLoc}{name}.pt", fit, torch.save,
+                                             lambda p: torch.load(p, map_location="cpu")))
+            if runSeed is not None:
+                torch.manual_seed(runSeed)   # fine-tune RNG identical whether or not the cache hit
 
     if useHybrid:
         config_hybrid = MambaConfig(d_model=hidden_size * 2,n_layers = 1,expand_factor=1,d_state=32,d_conv=16,classifer=True)
@@ -875,8 +936,17 @@ def main():
 
         print("\nEntering Decision Trees (LightGBM) Training Loop")
         classicModel = LGBMClassifier(objective="multiclass",num_classes=num_classes,n_estimators=30,max_depth=-1,learning_rate=0.05,subsample=0.8,colsample_bytree=0.8,verbosity=-1)   # or 'verbose' for older builds)
+        lgb_src = None
+        if pretrainOrbit:
+            # Continued boosting: the target fit adds its 30 trees on top of the source booster's.
+            def fit_lgb():
+                sd = srcData()
+                return clone(classicModel).fit(sd[3].reshape(len(sd[3]), -1).astype(np.float32),
+                                               sd[4].reshape(-1).astype(np.int32))
+            lgb_src = pretrained(f"{srcWeightsLoc}LightGBM.txt", fit_lgb,
+                                 lambda m, p: m.booster_.save_model(p), lambda p: p)
         DTTimer = timer()
-        classicModel.fit(X_train, y_train)
+        classicModel.fit(X_train, y_train, init_model=lgb_src)
         DTTimer.toc()
         printDTModelSize(classicModel)
         print("\nDecision Trees (LightGBM) Validation")
@@ -1037,9 +1107,26 @@ def main():
         train_data_MR = np.transpose(train_data, (0, 2, 1))
 
         clf_mr = RocketClassifier(num_kernels=10000, rocket_transform='minirocket', n_jobs=-1, random_state=runSeed)
-        mrTimer = timer()
-        clf_mr.fit(train_data_MR, train_label)
-        mrTimer.toc()
+        if pretrainOrbit:
+            # Source kernels + scaler kept; the ridge head is refit on the target, pulled toward the
+            # source head (alpha = the source's CV-selected one) instead of toward zero.
+            def fit_mr():
+                sd = srcData()
+                return clone(clf_mr).fit(np.transpose(sd[3], (0, 2, 1)), sd[4])
+            clf_mr = pretrained(f"{srcWeightsLoc}MiniRocket.pkl", fit_mr, pickleSave, pickleLoad)
+            mrTimer = timer()
+            pipe = clf_mr._get_delegate()
+            ridge = pipe.classifier_
+            assert np.array_equal(ridge.classes_, np.arange(num_classes)), "a class was missing from the source"
+            Y_mr = np.where(np.ravel(train_label)[:, None] == ridge.classes_[None, :], 1.0, -1.0)
+            W_mr, b_mr = biasedRidgeDual(np.asarray(pipe.transformers_.transform(train_data_MR)), Y_mr,
+                                         ridge.coef_.T, ridge.alpha_)
+            ridge.coef_, ridge.intercept_ = W_mr.T, b_mr
+            mrTimer.toc()
+        else:
+            mrTimer = timer()
+            clf_mr.fit(train_data_MR, train_label)
+            mrTimer.toc()
         printMiniROCKETSize(clf_mr)
 
         print("\nMiniRocket Validation")
@@ -1062,6 +1149,8 @@ def main():
         )
 
         print('\nEntering LSTM Training Loop')
+        if pretrainOrbit:
+            initFromSource(model_LSTM, "LSTM")
         trainClassifier(model_LSTM,optimizer_LSTM,scheduler_LSTM,[train_loader,test_loader,val_loader],criterion,num_epochs,device,classLabels=classlabels)
         printModelParmSize(model_LSTM)
         print("\nLSTM Validation")
@@ -1100,6 +1189,8 @@ def main():
             print(f"[SHAP] CSVs written to: {shap_dir_lstm}")
 
     print('\nEntering Mamba Training Loop')
+    if pretrainOrbit:
+        initFromSource(model_mamba, "Mamba")
     trainClassifier(model_mamba,optimizer_mamba,scheduler_mamba,[train_loader,test_loader,val_loader],criterion,num_epochs,device,classLabels=classlabels)
     printModelParmSize(model_mamba)
 
@@ -1122,6 +1213,8 @@ def main():
             factor=0.5,             # shrink LR by 50%
             patience=schedulerPatience
         )
+        if pretrainOrbit:
+            initFromSource(model_transformer, "Transformer")
         trainClassifier(model_transformer,optimizer_transformer,scheduler_transformer,[train_loader,test_loader,val_loader],criterion,num_epochs,device,classLabels=classlabels)
         printModelParmSize(model_transformer)
 
@@ -1144,6 +1237,8 @@ def main():
             factor=0.5,             # shrink LR by 50%
             patience=schedulerPatience
         )
+        if pretrainOrbit:
+            initFromSource(model_cnn, "CNN")
         trainClassifier(model_cnn,optimizer_cnn,scheduler_cnn,[train_loader,test_loader,val_loader],criterion,num_epochs,device,classLabels=classlabels)
         printModelParmSize(model_cnn)
 

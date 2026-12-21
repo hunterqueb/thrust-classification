@@ -27,7 +27,7 @@ from pathlib import Path
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "seqClassification"))
-from aggregateManuscript import (_disp, _pivot, agg, conformal_table, emit,  # noqa: E402
+from aggregateManuscript import (_disp, _pivot, add_subset_arg, agg, apply_subset, conformal_table, emit,  # noqa: E402
                                  feat_label, load, load_conformal, paired_delta, rpf1_table)
 
 # The training script's "Entering <X> Training Loop" names -> the in-sequence tables' names.
@@ -57,7 +57,9 @@ def main() -> None:
     ap.add_argument("--no-color", action="store_true", help="drop \\cellcolor from those tables")
     ap.add_argument("--color-lo", type=float, default=0.25)
     ap.add_argument("--color-hi", type=float, default=0.75)
+    add_subset_arg(ap)
     a = ap.parse_args()
+    apply_subset(a, ap)
 
     ev = load_total("parsed_data/*/_group/csv/summary_manuscript.csv")
     out = a.out_dir
